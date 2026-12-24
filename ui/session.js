@@ -1,0 +1,172 @@
+// The screen of the other computer, with everything around it. The same code runs in the window on a Mac or PC
+// (mouse and real keyboard) and on the iPhone (fingers).
+//
+// env: { os, readClip(), writeClip(text), saver(name, size), onClose(), learned(info), shareClip, reveal(where) }
+import { Session } from '../core/viewer.js';
+import { h, icon, desk, size, toast } from './dom.js';
+import { KeySender, SoftKeys, diff, COMBO_NAMES } from './keys.js';
+import { Touch } from './touch.js';
+import { Transfers } from './transfers.js';
+
+const ENDS = {
+  'no-answer': n => [`${n} does not answer`, 'It may be asleep, switched off or without internet.'],
+  'no-path': n => [`No way through to ${n}`, `Both sides are online, but their networks do not let them connect directly. Set up the relay on ${n}: Far Desk, Settings, Away from home.`],
+  refused: n => [`${n} said no`, 'Nobody agreed there, or this device was removed from its list.'], busy: n => [`${n} is busy`, 'Four devices are using it already.'],
+  dropped: n => [`The line to ${n} was lost`, 'It could not be opened again.'], closed: n => ['Session ended', `It was ended on ${n}.`], error: () => ['That did not work', 'Something went wrong while connecting.'],
+};
+const QUALITIES = [['auto', 'Automatic'], ['sharp', 'Sharpest'], ['smooth', 'Smoothest'], ['saver', 'Save data']];
+const FILL = '\u00a0'.repeat(24);          // so that deleting on the phone always has something to delete
+const pref = { get: k => { try { return JSON.parse(localStorage.getItem('fd.' + k)); } catch { return null; } }, set: (k, v) => { try { localStorage.setItem('fd.' + k, JSON.stringify(v)); } catch {} } };
+
+export class SessionUI {
+  constructor(root, { presence, computer, env }) {
+    Object.assign(this, { root, computer, env, presence }); this.z = 1; this.pan = [0, 0]; this.cur = [0.5, 0.5]; this.off = new AbortController(); this.info = null;
+    this.fingers = matchMedia('(pointer: coarse)').matches; this.#build(); this.#listen(); this.#open();
+  }
+  // ---- connection
+  #open() {
+    const wants = pref.get('wants.' + this.computer.id) || {};
+    this.session = new Session({ presence: this.presence, id: this.computer.id, wants, on: {
+      state: (s, why) => this.#state(s, why), video: st => { if (this.video.srcObject !== st) this.video.srcObject = st; this.video.play().catch(() => {}); },
+      hello: i => this.#hello(i), message: m => this.#message(m), chunk: (r, b) => this.files.chunk(r, b) } });
+    this.files = new Transfers(this.session, { saver: this.env.saver, onChange: () => this.#jobs() });
+    const send = m => this.session.send(m); this.soft = new SoftKeys(send, m => this.#mods(m)); this.keys = new KeySender(send, { mine: this.env.os === 'win' ? 'win' : 'mac', theirs: this.computer.os === 'win' ? 'win' : 'mac' }); this.session.start();
+  }
+  #state(s, why) {
+    const n = this.computer.name; this.up = s === 'up'; this.badge.hidden = s !== 'weak'; if (s === 'weak') { this.badge.textContent = 'Weak line…'; return; }
+    if (s === 'up') { this.veil.hidden = true; this.dark = false; return; }
+    if (s === 'again') this.files?.dropped();
+    if (s !== 'ended') return this.#veil({ calling: `Calling ${n}…`, connecting: 'Opening the line…', waiting: `Waiting for somebody at ${n} to allow it…`, again: 'Trying again…' }[s] || '', '', [['Cancel', () => this.close()]], true);
+    this.files.dropped(); this.#pop(null); if (why === 'you') return;
+    const [t, p] = (ENDS[why] || ENDS.error)(n); this.#veil(t, p, [['Try again', () => { this.session = null; this.#open(); }, 'main'], ['Close', () => this.close()]]);
+  }
+  #veil(title, text, buttons = [], calling = false, more = null) { this.veil.replaceChildren(h(calling ? 'div.calling' : 'div', {}, desk(this.computer.os, false)), h('h2', {}, title), text && h('p', {}, text), more || '', h('div.row', {}, buttons.map(([t, f, c]) => h('button.' + (c || 'quiet'), { onclick: f }, t)))); this.veil.hidden = false; }
+  #hello(i) {
+    this.info = i; this.screen = i.screen; this.quality = i.quality; this.computer.os = i.os === 'win' ? 'win' : 'mac'; this.keys.theirs = this.computer.os; this.env.learned?.(i);
+    this.root.classList.toggle('win', i.os === 'win'); if (this.sound) this.session.send({ t: 'sound', on: true });
+    if (i.canSee === false) this.#veil(`${i.name} does not show its screen yet`, 'On that Mac open Far Desk and press Allow next to “Show the screen”.', [['Close', () => this.close()]]); else if (i.canControl === false) toast('You can look, but not click yet: on that Mac open Far Desk and press Allow next to “Use mouse and keyboard”.', 8000);
+    if (i.locked) this.#locked(true); this.#share();
+  }
+  #message(m) {
+    if (this.files.message(m)) return;
+    if (m.t === 'clip') { this.clipSeen = m.s; if (m.asked || !this.fingers) Promise.resolve(this.env.writeClip(m.s)).then(() => m.asked && toast(m.s ? 'Copied here.' : 'Nothing is copied over there.')).catch(() => { this.clipWait = m.s; toast('Tap “Copy from there” once more.'); }); }
+    else if (m.t === 'screens') { this.info.screens = m.screens; this.screen = m.screen; this.#refresh(); } else if (m.t === 'dark') { this.dark = true; setTimeout(() => { if (this.dark && this.up && this.veil.hidden) { this.badge.hidden = false; this.badge.textContent = 'Waiting for the picture…'; } }, 1500); }
+    else if (m.t === 'light') { this.dark = false; this.badge.hidden = true; } else if (m.t === 'locked') this.#locked(m.on); else if (m.t === 'nosound') { this.sound = false; toast('That computer cannot send its sound.'); this.#refresh(); }
+  }
+  /** A locked Mac takes its password from us; Windows hides its lock screen from every normal program. */
+  #locked(on) {
+    if (!on) { if (this.lockShown) { this.lockShown = false; this.veil.hidden = true; } return; }
+    this.lockShown = true; const n = this.computer.name;
+    if (this.info?.os === 'win') return this.#veil(`${n} is locked`, 'Windows does not let programs reach its lock screen. Unlock it at the computer; the picture then comes back by itself.', [['Close', () => this.close()]]);
+    const pw = h('input', { type: 'password', autocomplete: 'off', placeholder: 'Password of that Mac', 'aria-label': 'Password of that Mac' });
+    const go = e => { e.preventDefault(); const s = pw.value; pw.value = ''; if (!s) return; this.session.send({ t: 'key', k: 'Shift', c: 'ShiftLeft', d: true }); this.session.send({ t: 'key', k: 'Shift', c: 'ShiftLeft', d: false }); setTimeout(() => { this.session.send({ t: 'text', s }); this.session.send({ t: 'key', k: 'Enter', c: 'Enter', d: true, once: true, m: {} }); }, 900); };
+    this.#veil(`${n} is locked`, 'Type its password to unlock it. It goes straight to that Mac and is not kept.', [['See the screen', () => { this.veil.hidden = true; }], ['Close', () => this.close()]], false, h('form.row', { onsubmit: go }, pw, h('button.main', { type: 'submit' }, 'Unlock'))); if (!this.fingers) pw.focus();
+  }
+  close() { if (this.closed) return; this.closed = true; this.off.abort(); clearInterval(this.tick); this.wake?.release?.().catch(() => {}); this.keys?.blur(); this.session?.end(); this.video.srcObject = null; this.root.replaceChildren(); this.env.onClose(); }
+  // ---- page
+  #build() {
+    this.video = h('video', { muted: true, autoplay: true }); this.video.setAttribute('playsinline', ''); this.video.playsInline = true; this.ring = h('div.ring', { hidden: true }); this.stage = h('div.stage', {}, this.video, this.ring);
+    this.veil = h('div.veil', { hidden: true }); this.badge = h('div.badge', { hidden: true }); this.pop = h('div.pop', { hidden: true }); this.kb = h('textarea.kb', { autocapitalize: 'off', autocomplete: 'off', autocorrect: 'off', spellcheck: false, tabindex: '-1', 'aria-label': 'Type on the other computer' }); this.kb.setAttribute('spellcheck', 'false');
+    const b = (name, label, f) => { const x = h('button', { 'aria-label': label, title: label, onclick: f }, icon(name)); (this.btns ||= {})[name] = x; return x; };
+    this.bar = h('div.bar', { role: 'toolbar', 'aria-label': 'Session' }, !this.fingers && h('span.name', {}, this.computer.name), this.fingers && b('keyboard', 'Keyboard', () => (this.typing ? this.kb.blur() : this.kb.focus({ preventScroll: true }))), this.fingers && b('pad', 'Mouse or finger', () => this.#mode()),
+      b('keys', 'Shortcuts', () => this.#pop('keys')), b('files', 'Files', () => this.#pop('files')), b('more', 'Screen, quality and sound', () => this.#pop('more')), !this.fingers && b('full', 'Full screen', () => this.#full()), b('end', 'End session', () => this.close()));
+    const k = (t, f, id) => h('button', { onpointerdown: e => e.preventDefault(), onclick: f, 'data-m': id }, t), mod = (t, m) => k(t, () => this.soft.toggle(m), m), key = (t, c) => k(t, () => this.soft.key(c));
+    this.row = h('div.softkeys', { hidden: true }, key('esc', 'Escape'), key('tab', 'Tab'), mod('ctrl', 'ctrl'), mod('alt', 'alt'), mod('cmd', 'meta'), mod('shift', 'shift'), key('←', 'ArrowLeft'), key('↑', 'ArrowUp'), key('↓', 'ArrowDown'), key('→', 'ArrowRight'), key('del', 'Delete'), key('home', 'Home'), key('end', 'End'), key('pg↑', 'PageUp'), key('pg↓', 'PageDown'), Array.from({ length: 12 }, (_, i) => key('F' + (i + 1), 'F' + (i + 1))));
+    this.root.className = 'session ' + (this.fingers ? 'fingers' : 'mouse'); this.root.replaceChildren(this.stage, this.badge, this.veil, this.pop, this.row, this.kb, this.bar);
+    if (this.fingers) { this.touchMode = pref.get('fingers') || 'mouse'; this.#modeIcon(); }
+  }
+  #listen() {
+    const o = { signal: this.off.signal }, on = (t, n, f, x = {}) => t.addEventListener(n, f, { ...o, ...x }); const relay = () => this.layout();
+    on(window, 'resize', relay); if (window.visualViewport) { on(visualViewport, 'resize', relay); on(visualViewport, 'scroll', relay); } on(this.video, 'resize', relay); on(this.video, 'loadedmetadata', relay);
+    on(this.root, 'contextmenu', e => { if (!e.target.closest('input')) e.preventDefault(); }); for (const g of ['gesturestart', 'gesturechange']) on(document, g, e => e.preventDefault(), { passive: false });
+    this.#mouse(on); this.#keyboard(on); if (this.fingers) this.#touch(on); this.#dropping(on);
+    on(document, 'visibilitychange', () => { if (document.visibilityState === 'visible') { this.presence.boards.kick(); this.session?.wake(); this.video.play().catch(() => {}); this.#stay(); this.#share(); } else this.keys?.blur(); });
+    this.tick = setInterval(() => this.#stats(), 2000); this.#stay();
+  }
+  async #stay() { try { this.wake = await navigator.wakeLock?.request('screen'); } catch {} }
+  // ---- picture
+  room() { const v = this.fingers ? window.visualViewport : null, W = v?.width || innerWidth, H = v?.height || innerHeight; if (!this.fingers) return { x: 0, y: 0, w: W, h: H }; const wide = this.root.classList.contains('wide'), typing = this.typing, b = this.bar.getBoundingClientRect(); return { x: 0, y: v?.offsetTop || 0, w: wide && !typing ? W - b.width : W, h: H - (typing ? this.row.offsetHeight : wide ? 0 : b.height) }; }
+  layout() {
+    if (this.closed) return; if (this.fingers) { this.root.classList.toggle('wide', innerWidth > innerHeight); const v = window.visualViewport; if (this.typing && v) this.row.style.top = v.offsetTop + v.height - this.row.offsetHeight + 'px'; }
+    const r = this.r = this.room(), vw = this.video.videoWidth || 1600, vh = this.video.videoHeight || 1000, f = Math.min(r.w / vw, r.h / vh); this.w = vw * f * this.z; this.h = vh * f * this.z; this.video.style.width = vw * f + 'px'; this.video.style.height = vh * f + 'px';
+    const keep = (p, room, len) => (len <= room ? (room - len) / 2 : Math.min(0, Math.max(room - len, p))); this.pan = [keep(this.pan[0], r.w, this.w), keep(this.pan[1], r.h, this.h)];
+    this.video.style.transform = `translate(${r.x + this.pan[0]}px, ${r.y + this.pan[1]}px) scale(${this.z})`; this.ring.style.transform = `translate(${r.x + this.pan[0] + this.cur[0] * this.w}px, ${r.y + this.pan[1] + this.cur[1] * this.h}px)`;
+  }
+  spot(x, y) { const r = this.r || this.room(), c = v => Math.max(0, Math.min(1, v)); return [c((x - r.x - this.pan[0]) / this.w), c((y - r.y - this.pan[1]) / this.h)]; }
+  #point(x, y) { this.cur = [x, y]; this.session?.point(x, y); }
+  #button(b, d) { this.keys?.flush && this.keys.alt && this.keys.flush(); this.session?.send({ t: 'btn', b, d: d ? 1 : 0, x: this.cur[0], y: this.cur[1], n: this.session.seq }); }
+  #mouse(on) {
+    let hide; const show = y => { if (this.fingers) return; if (y < 60) { this.bar.classList.add('show'); clearTimeout(hide); hide = null; } else if (!hide && this.pop.hidden) hide = setTimeout(() => { this.bar.classList.remove('show'); hide = null; }, 900); };
+    this.bar.classList.add('show'); hide = setTimeout(() => { hide = null; this.bar.classList.remove('show'); }, 4000);
+    on(window, 'pointermove', e => { if (e.pointerType === 'touch') return; show(e.clientY); if (e.target === this.video || e.target === this.stage || this.held) this.#point(...this.spot(e.clientX, e.clientY)); });
+    on(this.stage, 'pointerdown', e => { if (e.pointerType === 'touch') return; e.preventDefault(); if (document.activeElement !== this.kb) document.activeElement?.blur?.(); this.#pop(null); this.held = (this.held || 0) + 1; this.stage.setPointerCapture(e.pointerId); this.cur = this.spot(e.clientX, e.clientY); this.#button(e.button, true); });
+    // with a second button held, the browser reports it as a move: compare what is pressed instead
+    let was = 0; const BIT = [[1, 0], [4, 1], [2, 2], [8, 3], [16, 4]]; on(this.stage, 'pointermove', e => { if (e.pointerType === 'touch') return; if (this.held) for (const [bit, b] of BIT) if ((e.buttons ^ was) & bit && was) this.#button(b, e.buttons & bit); was = e.buttons; });
+    const up = e => { if (e.pointerType === 'touch' || !this.held) return; this.held = 0; was = 0; this.cur = this.spot(e.clientX, e.clientY); this.#button(e.button < 0 ? 0 : e.button, false); }; on(this.stage, 'pointerup', up); on(this.stage, 'pointercancel', up);
+    on(this.stage, 'wheel', e => { e.preventDefault(); if (e.ctrlKey && !this.keys?.sent?.size) return; const k = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1; this.session?.send({ t: 'wheel', dx: e.deltaX * k, dy: e.deltaY * k }); }, { passive: false });
+  }
+  #touch(on) {
+    const t = this.touch = new Touch({ move: (x, y) => { this.#point(x, y); this.#follow(); }, button: (b, d) => this.#button(b, d), click: b => { this.#button(b, true); this.#button(b, false); }, wheel: (dx, dy) => this.session?.send({ t: 'wheel', dx, dy }), pan: (x, y) => { this.pan[0] += x; this.pan[1] += y; this.layout(); },
+      zoom: (f, x, y) => { const [u, v] = this.spot(x, y), r = this.r; this.z = Math.max(1, Math.min(8, this.z * f)); this.layout(); this.pan = [x - r.x - u * this.w, y - r.y - v * this.h]; this.layout(); }, spot: (x, y) => this.spot(x, y), pic: () => [this.w || 1, this.h || 1], buzz: () => navigator.vibrate?.(12) }, { mode: this.touchMode });
+    const pts = e => [...e.targetTouches].map(p => [p.clientX, p.clientY]); this.ring.hidden = this.touchMode !== 'mouse';
+    for (const [n, f] of [['touchstart', 'start'], ['touchmove', 'move'], ['touchend', 'end']]) on(this.stage, n, e => { e.preventDefault(); if (n === 'touchstart') this.#pop(null); t[f](pts(e), e.timeStamp); }, { passive: false }); on(this.stage, 'touchcancel', () => t.reset());
+  }
+  /** Zoomed in, the picture moves along so the pointer stays in sight. */
+  #follow() { const r = this.r; if (!r) return; for (const [i, room, len] of [[0, r.w, this.w], [1, r.h, this.h]]) { const p = this.pan[i] + this.cur[i] * len, m = room * 0.18; if (len > room) { if (p < m) this.pan[i] += m - p; else if (p > room - m) this.pan[i] -= p - room + m; } } this.layout(); }
+  #mode() { this.touchMode = this.touchMode === 'mouse' ? 'finger' : 'mouse'; pref.set('fingers', this.touchMode); this.touch.mode = this.touchMode; this.#modeIcon(); this.ring.hidden = this.touchMode !== 'mouse'; toast(this.touchMode === 'mouse' ? 'Mouse: slide to move the pointer, tap to click' : 'Finger: tap where you want to click, slide to scroll'); }
+  #modeIcon() { this.btns.pad.replaceChildren(icon(this.touchMode === 'mouse' ? 'pad' : 'touch')); }
+  // ---- typing
+  #keyboard(on) {
+    const mine = () => { const a = document.activeElement; return this.up && this.veil.hidden && (!a || a === document.body || a === this.stage || (!a.matches('input, textarea') && !this.pop.contains(a) && !this.bar.contains(a))); };
+    on(window, 'keydown', e => { if (e.key === 'Escape' && !this.pop.hidden) { this.#pop(null); e.preventDefault(); return; } if (document.activeElement === this.kb) return this.#hard(e); if (!mine()) return; e.preventDefault(); this.keys.down(e); });
+    on(window, 'keyup', e => { if (document.activeElement === this.kb || !this.keys) return; this.keys.up(e); }); on(window, 'blur', () => { this.keys?.blur(); this.touch?.reset(); }); on(window, 'focus', () => this.#share());
+    let text = FILL; const fresh = () => { text = FILL; this.kb.value = FILL; this.kb.setSelectionRange(FILL.length, FILL.length); };
+    on(this.kb, 'focus', () => { this.typing = true; this.btns.keyboard?.classList.add('on'); this.row.hidden = false; this.#pop(null); fresh(); setTimeout(() => this.layout(), 60); setTimeout(() => this.layout(), 400); });
+    on(this.kb, 'blur', () => { this.typing = false; this.btns.keyboard?.classList.remove('on'); this.row.hidden = true; setTimeout(() => this.layout(), 60); });
+    on(this.kb, 'input', e => { const now = this.kb.value; this.soft.typed(diff(text, now)); text = now; if (!e.isComposing && (now.length < 6 || now.length > 400 || now.endsWith('\n'))) fresh(); });
+  }
+  /** A real keyboard joined to the phone: the keys that leave no text behind. */
+  #hard(e) { if (['Escape', 'Tab', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown', 'Delete'].includes(e.key)) { e.preventDefault(); this.session?.send({ t: 'key', k: e.key, c: e.key, d: true, once: true, m: { ...this.soft.mods, shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey, meta: e.metaKey } }); } else if ((e.metaKey || e.ctrlKey) && e.key.length === 1) { e.preventDefault(); this.keys.down(e); } }
+  #mods(m) { for (const b of this.row.querySelectorAll('[data-m]')) { b.classList.toggle('on', !!m[b.dataset.m]); b.setAttribute('aria-pressed', !!m[b.dataset.m]); } }
+  /** What was copied here can be pasted there. On the iPhone this needs a tap, because the phone asks each time. */
+  async #share() { if (this.fingers || !this.env.shareClip || !this.up && !this.info) return; try { const t = await this.env.readClip(); if (t && t !== this.clipSeen) { this.clipSeen = t; this.session.send({ t: 'clip', s: t }); } } catch {} }
+  async #full() { if (document.fullscreenElement) return document.exitFullscreen(); try { await document.documentElement.requestFullscreen({ navigationUI: 'hide' }); await navigator.keyboard?.lock?.(); toast('Hold Esc to leave full screen'); } catch (e) { console.warn('full screen', e.message); } }
+  // ---- panels
+  #pop(what) { const same = this.open === what && !this.pop.hidden; for (const [n, b] of Object.entries(this.btns)) if (['keys', 'files', 'more'].includes(n)) b.classList.toggle('on', n === what && !same); this.bar.classList.toggle('open', !!what && !same); if (!what || same) { this.pop.hidden = true; this.open = null; return; } if (this.typing) this.kb.blur(); this.open = what; this.pop.hidden = false; this.#refresh(true); }
+  #refresh(first) { if (!this.open || !this.info) { if (first && this.open) this.pop.replaceChildren(h('p.soft', {}, 'Not connected yet.')); return; } if (this.open === 'more') this.#more(); else if (this.open === 'keys') this.#combos(); else if (first) this.#files(); }
+  #combos() {
+    const send = n => () => { this.session.send({ t: 'combo', name: n }); if (!this.fingers) this.#pop(null); }; const paste = async () => { try { const t = await this.env.readClip(); if (!t) return toast('Nothing is copied here.'); this.clipSeen = t; this.session.send({ t: 'clip', s: t }); toast('Copied over. Paste it there.'); } catch { toast('This device did not allow it.'); } };
+    this.pop.replaceChildren(h('div', {}, h('h3', {}, 'Shortcuts'), h('div.chips', {}, COMBO_NAMES[this.computer.os].map(([n, t]) => h('button', { onclick: send(n) }, t)))), h('div', {}, h('h3', {}, 'Copied text'), h('div.chips', {}, h('button', { onclick: paste }, 'Send mine over'), h('button', { onclick: () => { if (this.clipWait) { this.env.writeClip(this.clipWait); this.clipWait = null; return toast('Copied here.'); } this.session.send({ t: 'copy' }); } }, 'Copy from there'))));
+  }
+  #more() {
+    const keep = () => pref.set('wants.' + this.computer.id, { screen: this.screen, quality: this.quality }), i = this.info; const chip = (t, on, f) => h('button', { onclick: f, 'aria-pressed': String(!!on), class: on ? 'on' : null }, t);
+    this.pop.replaceChildren(...[i.screens.length > 1 && h('div', {}, h('h3', {}, 'Screen'), h('div.chips', {}, i.screens.map(s => chip(s.name + (s.main ? ' (main)' : ''), s.id === this.screen, () => { this.screen = s.id; this.session.send({ t: 'screen', id: s.id }); keep(); this.#more(); })))),
+      h('div', {}, h('h3', {}, 'Picture'), h('div.chips', {}, QUALITIES.map(([q, t]) => chip(t, q === this.quality, () => { this.quality = q; this.session.send({ t: 'quality', q }); keep(); this.#more(); })))),
+      h('div', {}, h('h3', {}, 'Sound'), h('div.chips', {}, chip('Off', !this.sound, () => this.#hear(false)), chip('On', this.sound, () => this.#hear(true)))), this.line = h('p.soft', {}, this.lineText || 'Measuring…')].filter(Boolean));
+  }
+  #hear(on) { this.sound = on; this.video.muted = !on; this.video.play().catch(() => {}); this.session.send({ t: 'sound', on }); this.#more(); }
+  async #stats() {
+    if (!this.up) return; const s = await this.session?.stats().catch(() => null); if (!s?.at) return; const p = this.prev; this.prev = s; const rate = p && s.bytes >= p.bytes ? (s.bytes - p.bytes) * 8 / (s.at - p.at) / 1000 : 0;
+    this.lineText = [s.w ? `${s.w} × ${s.h}` : '', `${Math.round(s.fps)} pictures a second`, `${s.ms} ms`, `${rate.toFixed(1)} Mbit/s`, s.path === 'relay' ? 'through the relay' : 'direct'].filter(Boolean).join(' · '); if (this.open === 'more' && this.line) this.line.textContent = this.lineText;
+  }
+  #files() {
+    this.names = h('div.names'); this.where = h('b', {}, ''); this.goUp = h('button.round', { 'aria-label': 'Up one folder', onclick: () => this.#look(this.upTo) }, icon('back')); this.jobBox = h('div.stack');
+    const pick = h('input', { type: 'file', multiple: true, hidden: true, onchange: () => { this.#put([...pick.files]); pick.value = ''; } });
+    this.pop.replaceChildren(h('div.path', {}, this.goUp, this.where, h('button.quiet', { onclick: () => pick.click() }, this.fingers ? 'Send a file' : 'Send files'), pick), this.names, this.jobBox); this.#look(this.path || ''); this.#jobs();
+  }
+  async #look(p) {
+    this.names.replaceChildren(h('p.soft', {}, 'Looking…')); let l; try { l = await this.files.look(p); } catch { return this.names.replaceChildren(h('p.soft', {}, 'No answer. Try once more.')); } if (this.open !== 'files') return;
+    this.path = l.path; this.upTo = l.up; this.goUp.disabled = l.up === null; this.where.textContent = l.path ? l.path.split(/[\\/]/).filter(Boolean).pop() || l.path : this.computer.name; this.where.title = l.path;
+    this.names.replaceChildren(...(l.items.length ? l.items.map(f => h('button', { onclick: () => (f.dir ? this.#look(f.path) : this.files.get(f.path, f.name, f.size)), title: f.dir ? 'Open' : 'Get this file' }, icon(f.dir ? 'files' : 'file'), h('span.grow', {}, f.name), f.dir ? '' : h('small', {}, size(f.size)))) : [h('p.soft', {}, l.error || 'Nothing in here.')]));
+  }
+  /** Files go into the folder that is open in the panel, otherwise into Downloads. */
+  #put(list) { const dir = this.open === 'files' && this.path ? this.path : null; for (const f of list) this.files.put(f, dir); }
+  #jobs() {
+    const l = this.files?.list || []; const last = l[0]; if (last?.state !== 'going' && last && last !== this.told && this.open !== 'files') { this.told = last; toast(last.state === 'done' ? (last.way === 'out' ? `${last.name} is there now` : `${last.name} has arrived`) : `${last.name}: ${last.text}`); } if (this.open !== 'files' || !this.jobBox) return;
+    this.jobBox.replaceChildren(...l.slice(0, 6).map(j => h('div.job', {}, h('div.row', {}, icon(j.way === 'in' ? 'down' : 'up'), h('span.grow', {}, j.name), j.state === 'going' ? h('button.quiet', { onclick: () => this.files.stop(j) }, 'Stop') : j.state === 'failed' ? h('small.bad', {}, j.text) : j.way === 'in' && j.result?.save ? h('button.main', { onclick: () => j.result.save() }, 'Save') : j.way === 'in' && this.env.reveal ? h('button.quiet', { onclick: () => this.env.reveal(j.result) }, 'Show') : h('small', {}, 'Done')), j.state === 'going' && h('progress', { max: Math.max(1, j.size), value: j.done }))));
+  }
+  #dropping(on) {
+    let sign; const has = e => [...(e.dataTransfer?.types || [])].includes('Files'), gone = () => { sign?.remove(); sign = null; }; on(window, 'dragover', e => { e.preventDefault(); if (has(e) && this.up && !sign) { sign = h('div.drop', {}, `Drop to send to ${this.computer.name}`); this.root.append(sign); } }); on(window, 'dragleave', e => { if (!e.relatedTarget) gone(); });
+    on(window, 'drop', e => { e.preventDefault(); gone(); if (!this.up) return; const files = [...(e.dataTransfer?.items || [])].filter(i => !i.webkitGetAsEntry?.()?.isDirectory).map(i => i.getAsFile()).filter(Boolean); if (files.length < (e.dataTransfer?.items.length || 0)) toast('Folders cannot be sent. Zip them first.'); if (files.length) { if (this.open !== 'files') this.#pop('files'); this.#put(files); } });
+  }
+}
